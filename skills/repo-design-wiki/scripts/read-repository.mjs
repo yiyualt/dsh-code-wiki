@@ -16,6 +16,7 @@ const gitId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i
 const regularModes = new Set(['100644', '100755'])
 const sensitivePart = /^(?:\.git$|\.(?:ssh|aws|gnupg|kube|npmrc|pypirc|netrc)(?:[._-]|$)|\.env(?:[._-]|$)|id_(?:rsa|dsa|ecdsa|ed25519)|(?:secrets?|credentials?|private[-_]key)(?:[._-]|$))/i
 const privateFile = /\.(?:key|pem|p12|pfx|jks|keystore|kdbx)$/i
+const ignoredPart = /^(?:\.venv|\.tox|\.mypy_cache|\.ruff_cache|\.pytest_cache|\.hypothesis|node_modules|__pycache__|\.cache|\.idea|\.vscode|\.eclipse|target|build|dist|out|\.next|\.nuxt|\.svelte-kit|coverage|\.nyc_output|\.terraform|vendor)$/i
 const sourceName = /\.(?:[cm]?[jt]sx?|rs|go|py|pyi|rb|java|kt|kts|scala|swift|c|cc|cpp|cxx|h|hh|hpp|cs|exs?|php|lua|sh|bash|zsh|fish|ps1|vue|svelte|css|scss|html|sql|proto|graphql|toml|ya?ml|jsonc?|ini|cfg|properties|xml|mdx?|rst|adoc|txt|gradle|bazel|slnx?|csproj)$/i
 const projectFile = /^(?:readme|license|copying|contributing|makefile|justfile|gemfile|rakefile|dockerfile(?:\.[^.]+)?|go\.mod|procfile|workspace)$/i
 
@@ -35,7 +36,8 @@ function eligiblePath(path, isDirectory = false) {
   if (typeof path !== 'string' || path.length > pathLimit || !path.isWellFormed() || /[\\\u0000-\u001f\u007f]/.test(path)) return false
   const parts = path.split('/')
   if (parts.some(part => !part || part === '.' || part === '..' || sensitivePart.test(part))) return false
-  if (isDirectory) return true
+  if (isDirectory) return !ignoredPart.test(parts.at(-1))
+  if (ignoredPart.test(parts.at(-2))) return false
   const name = parts.at(-1)
   return !privateFile.test(name) && (sourceName.test(name) || projectFile.test(name))
 }

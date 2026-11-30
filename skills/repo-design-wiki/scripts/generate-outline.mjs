@@ -20,7 +20,7 @@ function repairPrompt(missing, turn) {
   return `${turnIssue(turn)}已通过的部分已经保留。只需修正下面的部分。\n${tasks.join('\n')}\n需要时先用 wiki_read 补读。一次调用一个工具，看到接受结果后再提交下一项。`
 }
 
-export async function generateOutline({ repository, instructions, openAuthor, signal, diagnostic = () => {} }) {
+export async function generateOutline({ repository, instructions, openAuthor, signal, onEvent = () => {}, diagnostic = () => {} }) {
   const context = JSON.stringify({ repository: repository.label, commit: repository.commit })
   const prompt = `${instructions.trim()}
 
@@ -44,6 +44,7 @@ export async function generateOutline({ repository, instructions, openAuthor, si
   const author = await openAuthor({ tools: [...tools, ...submissions.tools], signal })
   try {
     async function run(instruction) {
+      onEvent({ type: 'progress', phase: 'turn', status: 'started' })
       const turn = await author.run(instruction)
       signal?.throwIfAborted()
       diagnostic({
@@ -52,6 +53,7 @@ export async function generateOutline({ repository, instructions, openAuthor, si
         modelFailed: turn.modelFailed === true, pendingTool: turn.pendingTool === true,
         malformedResponse: turn.malformedResponse === true,
       })
+      onEvent({ type: 'progress', phase: 'turn', status: 'finished', kind: turn.kind })
       return turn
     }
 
