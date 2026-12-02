@@ -102,14 +102,52 @@ window.__ModuleLoader__.load({
           (chapter.connection === undefined || validChapterConnection(chapter.connection)))
     }
 
-    async function loadOutline(repository) {
-      const response = await requestWiki('outline', repositoryInput(repository))
-      const { result, error } = await wikiJson(response, outlineError)
+    async function loadOutline(repository, onProgress = () => {}) {
+      const response = await requestWiki('outline', repositoryInput(repository), 'application/x-ndjson')
+      const mimeType = response.headers?.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
+      if (response.ok && mimeType === 'application/x-ndjson') {
+        return loadOutlineStream(response.body, onProgress, repository)
+      }
+      const fallbackError = response.status >= 400 ? `生成目录的请求失败（HTTP ${response.status}），请重试。` : outlineError
+      const { result, error } = await wikiJson(response, fallbackError)
       if (error) return { error }
       if (!validOutline(result, repository.source) || (result.id !== undefined && !validDocumentId(result.id))) {
         return { error: outlineError }
       }
       const { id = null, mainline, commit, chapters, overview } = result
+      return { id, mainline: mainline.trim(), commit, chapters, overview }
+    }
+
+    async function loadOutlineStream(stream, onProgress, repository) {
+      let result
+      try {
+        for await (const line of chapterLines(stream)) {
+          let message
+          try {
+            message = JSON.parse(line)
+          } catch {
+            return { error: outlineError }
+          }
+          switch (message?.type) {
+            case 'heartbeat':
+            case 'progress':
+              onProgress(message)
+              break
+            case 'done':
+              result = message
+              break
+            case 'error':
+              return { error: hasText(message.error) ? message.error : outlineError }
+            default:
+              return { error: outlineError }
+          }
+        }
+      } catch {
+        return { error: outlineError }
+      }
+      if (!result || (result.id !== undefined && !validDocumentId(result.id))) return { error: outlineError }
+      if (!result.result || !validOutline({ ...result.result, id: undefined }, repository.source)) return { error: outlineError }
+      const { id = null, mainline, commit, chapters, overview } = { ...result.result, id: result.id }
       return { id, mainline: mainline.trim(), commit, chapters, overview }
     }
 
@@ -214,6 +252,8 @@ window.__ModuleLoader__.load({
             return { error: chapterDataError }
           }
           switch (message?.type) {
+            case 'heartbeat':
+              break
             case 'body':
               if (!validChapterContent(message.content) || message.content.diagrams.length) {
                 return { error: chapterDataError }
@@ -289,7 +329,7 @@ window.__ModuleLoader__.load({
     function createWikiStore(pickDirectory) {
       let snapshot = {
         draft: { source: 'github', repositoryUrl: '', repositoryPath: '' },
-        view: 'library', opened: null, chapterIndex: 0, picker: null, generatingOutline: false, error: '',
+        view: 'library', opened: null, chapterIndex: 0, picker: null, generatingOutline: false, outlinePhase: '', error: '',
         summaries: [], temporary: null, loadingLibrary: true, libraryError: '', openingId: null, openError: '',
         managingId: null,
       }
@@ -422,17 +462,21 @@ window.__ModuleLoader__.load({
           }
 
           openVersion++
-          update({ generatingOutline: true, error: '', openingId: null, openError: '' })
+          update({ generatingOutline: true, outlinePhase: '', error: '', openingId: null, openError: '' })
           try {
-            const { id, mainline, commit, chapters, overview, error } = await loadOutline(repository)
+            const { id, mainline, commit, chapters, overview, error } = await loadOutline(repository, progress => {
+              if (progress.type === 'progress' && progress.phase === 'turn') {
+                update({ outlinePhase: progress.status === 'started' ? 'model' : 'repair' })
+              }
+            })
             if (error) {
-              update({ generatingOutline: false, error })
+              update({ generatingOutline: false, outlinePhase: '', error })
               return
             }
             showDocument({ id, document: { ...repository, mainline, commit, chapters, overview }, chapterWork: [], legacy: false },
-              { generatingOutline: false })
+              { generatingOutline: false, outlinePhase: '' })
           } catch {
-            update({ generatingOutline: false, error: outlineError })
+            update({ generatingOutline: false, outlinePhase: '', error: outlineError })
           }
         },
         async generateChapter() {
@@ -515,7 +559,7 @@ window.__ModuleLoader__.load({
       listing?.truncated && h('p', null, '此处仅显示部分文件夹。'))
     }
 
-    function SourceForm({ id, draft, onChange, onSubmit, error, picker, generatingOutline, onChooseFolder, listDirectory }) {
+    function SourceForm({ id, draft, onChange, onSubmit, error, picker, generatingOutline, outlinePhase, onChooseFolder, listDirectory }) {
       const sourceId = useId()
       const selectedSource = useRef(null)
       const local = draft.source === 'local'
@@ -552,7 +596,8 @@ window.__ModuleLoader__.load({
             h('span', null, '公开 GitHub 仓库地址'),
             h(Input, { type: 'url', name: 'repositoryUrl', value: draft.repositoryUrl, required: true, disabled: busy,
               autoComplete: 'off', spellCheck: false, onChange: event => onChange({ repositoryUrl: event.target.value }) })),
-        h(Button, { type: 'submit', variant: 'primary', disabled: !ready || busy }, generatingOutline ? '正在生成目录…' : '生成文档'),
+        h(Button, { type: 'submit', variant: 'primary', disabled: !ready || busy },
+          generatingOutline ? (outlinePhase === 'repair' ? '正在修正目录…' : '正在生成目录…') : '生成文档'),
         picker === 'native' && h('p', { role: 'status', className: 'dsh-code-wiki-feedback' }, '正在打开文件夹选择器…'),
         error && h('p', { role: 'alert', className: 'dsh-code-wiki-feedback' }, error),
         picker === 'browser' && h(FolderBrowser, {
@@ -896,7 +941,7 @@ window.__ModuleLoader__.load({
     }
 
     function CodeWikiPage({ store, listDirectory }) {
-      const { draft, view, opened, chapterIndex, picker, generatingOutline, error,
+      const { draft, view, opened, chapterIndex, picker, generatingOutline, outlinePhase, error,
         summaries, temporary, loadingLibrary, libraryError, openingId, openError, managingId } = useSyncExternalStore(store.subscribe, store.getSnapshot)
       const { document, chapterWork, legacy } = opened ?? {}
       const [showArchived, setShowArchived] = useState(false)
@@ -1001,7 +1046,7 @@ window.__ModuleLoader__.load({
                     chapterFailure && h('p', { className: 'dsh-code-wiki-feedback', role: 'alert' }, chapterFailure)))))
             : h('div', { className: 'dsh-code-wiki-library' },
               formOpen && h(SourceForm, { id: formId, draft, onChange: store.changeDraft, onSubmit: store.generateDocument,
-                error, picker, generatingOutline, onChooseFolder: store.chooseFolder, listDirectory }),
+                error, picker, generatingOutline, outlinePhase, onChooseFolder: store.chooseFolder, listDirectory }),
               h(DocumentLibrary, { summaries, temporary, loading: loadingLibrary, loadError: libraryError, openError, openingId, managingId,
                 showArchived, onShowArchived: setShowArchived, formOpen, disabled: Boolean(picker) || generatingOutline,
                 onOpen: store.openDocument, onRefresh: store.refreshLibrary, onManage: store.manageDocument }))))

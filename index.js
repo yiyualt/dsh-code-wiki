@@ -52,13 +52,25 @@ function streamChapter(requestSignal, headers, execute, fail) {
       const emit = event => {
         if (!signal.aborted) controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'))
       }
+      // Keepalive heartbeat: generation gaps between submissions can span minutes.
+      // Bytes on the wire stop the browser network stack from reclaiming the idle
+      // connection, so a long model call is slow but never fatal.
+      const heartbeat = setInterval(() => emit({ type: 'heartbeat' }), 5_000)
+      const finishHeartbeat = () => clearInterval(heartbeat)
       void (async () => {
         try {
           const result = await execute(signal, emit)
-          emit({ type: 'done', warning: result.warning })
+          const { id, warning, ...outline } = result ?? {}
+          emit({
+            type: 'done',
+            ...(id !== undefined && { id }),
+            ...(warning !== undefined && { warning }),
+            ...(Object.keys(outline).length && { result: outline }),
+          })
         } catch (error) {
           if (!signal.aborted) emit({ type: 'error', error: fail(error).message })
         } finally {
+          finishHeartbeat()
           if (!canceled.signal.aborted) controller.close()
         }
       })()
@@ -245,7 +257,7 @@ function registerGeneration(ctx, route, label, run) {
       const { signal } = request
       const requestId = randomUUID()
       const chapterRoute = route === 'chapter'
-      const headers = { ...responseHeaders, 'x-dsh-wiki-request-id': requestId, ...(chapterRoute && { vary: 'Accept' }) }
+      const headers = { ...responseHeaders, 'x-dsh-wiki-request-id': requestId, vary: 'Accept' }
       // Generation diagnostics are supplied by the Skill and contain status details only.
       const diagnostic = record => console.info('[dsh-code-wiki]', JSON.stringify({ requestId, route, ...record }))
       const fail = error => {
@@ -263,7 +275,7 @@ function registerGeneration(ctx, route, label, run) {
           openAuthor: options => openWikiAuthor(ctx, options),
         })
       }
-      if (chapterRoute && request.headers.get('accept')?.includes('application/x-ndjson')) {
+      if (request.headers.get('accept')?.includes('application/x-ndjson')) {
         return streamChapter(signal, headers, execute, fail)
       }
       try {
